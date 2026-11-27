@@ -139,3 +139,38 @@ func TestManagerRuntimeAddRemoveDuringShutdown(t *testing.T) {
 	}
 	require.Empty(t, m.scopes)
 }
+
+type orderedTestOutbound struct {
+	*scopedTestOutbound
+	events *[]string
+}
+
+func (o *orderedTestOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	*o.events = append(*o.events, o.Tag())
+	if stage == adapter.StartStateInitialize {
+		scope.Add(func() error {
+			*o.events = append(*o.events, "close "+o.Tag())
+			return nil
+		})
+	}
+	return nil
+}
+
+func TestManagerOrdersCurrentMembersAtEveryStage(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	manager := NewManager(logger, NewRegistry(), endpoint.NewManager(nil), "dependent")
+	var events []string
+	require.NoError(t, manager.Add(&orderedTestOutbound{newScopedTestOutbound("dependent", "base"), &events}))
+	require.ErrorContains(t, manager.Initialize(nil), "dependency[base] not found")
+	require.NoError(t, manager.Add(&orderedTestOutbound{newScopedTestOutbound("base"), &events}))
+	require.NoError(t, manager.Initialize(nil))
+	require.NoError(t, manager.Add(&orderedTestOutbound{newScopedTestOutbound("late", "base"), &events}))
+	scope := adapter.NewScope(t.Context(), logger)
+	for _, stage := range adapter.ListStartStages {
+		require.NoError(t, scope.Start("outbound", manager, stage))
+		require.Equal(t, []string{"base", "late", "dependent"}, events)
+		events = nil
+	}
+	require.NoError(t, scope.Close())
+	require.Equal(t, []string{"close dependent", "close late", "close base"}, events)
+}

@@ -16,22 +16,21 @@ import (
 var _ adapter.OutboundManager = (*Manager)(nil)
 
 type Manager struct {
-	logger                  log.ContextLogger
-	registry                adapter.OutboundRegistry
-	endpoint                adapter.EndpointManager
-	defaultTag              string
-	access                  sync.RWMutex
-	lifecycleAccess         sync.Mutex
-	started                 bool
-	closed                  bool
-	stage                   adapter.StartStage
-	scope                   *adapter.Scope
-	scopes                  map[adapter.Outbound]*adapter.Scope
-	outbounds               []adapter.Outbound
-	outboundByTag           map[string]adapter.Outbound
-	dependByTag             map[string][]string
-	defaultOutbound         adapter.Outbound
-	defaultOutboundFallback func() (adapter.Outbound, error)
+	logger          log.ContextLogger
+	registry        adapter.OutboundRegistry
+	endpoint        adapter.EndpointManager
+	defaultTag      string
+	access          sync.RWMutex
+	lifecycleAccess sync.Mutex
+	started         bool
+	closed          bool
+	stage           adapter.StartStage
+	scope           *adapter.Scope
+	scopes          map[adapter.Outbound]*adapter.Scope
+	outbounds       []adapter.Outbound
+	outboundByTag   map[string]adapter.Outbound
+	dependByTag     map[string][]string
+	defaultOutbound adapter.Outbound
 }
 
 func NewManager(logger log.ContextLogger, registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *Manager {
@@ -46,8 +45,31 @@ func NewManager(logger log.ContextLogger, registry adapter.OutboundRegistry, end
 	}
 }
 
-func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) {
-	m.defaultOutboundFallback = defaultOutboundFallback
+func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
+	m.access.Lock()
+	defer m.access.Unlock()
+	if m.defaultTag != "" && m.defaultOutbound == nil {
+		defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
+		if !loaded {
+			return E.New("default outbound not found: ", m.defaultTag)
+		}
+		m.defaultOutbound = defaultEndpoint
+	}
+	if m.defaultOutbound == nil {
+		directOutbound, err := defaultOutboundFallback()
+		if err != nil {
+			return E.Cause(err, "create direct outbound for fallback")
+		}
+		m.outbounds = append(m.outbounds, directOutbound)
+		m.outboundByTag[directOutbound.Tag()] = directOutbound
+		m.defaultOutbound = directOutbound
+	}
+	_, err := sortOutbounds(m.outboundsAndEndpointsLocked())
+	return err
+}
+
+func (m *Manager) outboundsAndEndpointsLocked() []adapter.Outbound {
+	return slices.Concat(m.outbounds, common.Map(m.endpoint.Endpoints(), func(it adapter.Endpoint) adapter.Outbound { return it }))
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -62,31 +84,24 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.scope = scope
 	if stage == adapter.StartStateInitialize {
 		scope.Add(m.Close)
-		if m.defaultTag != "" && m.defaultOutbound == nil {
-			defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
-			if !loaded {
-				m.access.Unlock()
-				return E.New("default outbound not found: ", m.defaultTag)
-			}
-			m.defaultOutbound = defaultEndpoint
-		}
-		if m.defaultOutbound == nil {
-			directOutbound, err := m.defaultOutboundFallback()
-			if err != nil {
-				m.access.Unlock()
-				return E.Cause(err, "create direct outbound for fallback")
-			}
-			m.outbounds = append(m.outbounds, directOutbound)
-			m.outboundByTag[directOutbound.Tag()] = directOutbound
-			m.defaultOutbound = directOutbound
-		}
 	}
-	outbounds := slices.Clone(m.outbounds)
+	// Subscriptions can replace members between stages. Sort the live snapshot
+	// so each remaining component starts after its dependencies.
+	outbounds := m.outboundsAndEndpointsLocked()
 	m.access.Unlock()
-	if stage == adapter.StartStateStart {
-		return m.startOutbounds(append(outbounds, common.Map(m.endpoint.Endpoints(), func(it adapter.Endpoint) adapter.Outbound { return it })...))
+	outbounds, err := sortOutbounds(outbounds)
+	if err != nil {
+		return err
 	}
 	for _, outbound := range outbounds {
+		if endpoint, registered := m.endpoint.Get(outbound.Tag()); registered && endpoint == outbound {
+			if stage == adapter.StartStateStart {
+				if err := m.endpoint.StartEndpoint(endpoint); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if err := m.startOutbound(outbound, stage); err != nil {
 			return err
 		}
@@ -131,6 +146,11 @@ func (m *Manager) Close() error {
 	m.access.Lock()
 	m.started = false
 	outbounds := m.outbounds
+	// Release dependents first, including when registration order differed from
+	// startup order. A failed graph validation still has to release every scope.
+	if sorted, err := sortOutbounds(m.outboundsAndEndpointsLocked()); err == nil {
+		outbounds = sorted
+	}
 	m.outbounds = nil
 	m.access.Unlock()
 	var err error
@@ -143,55 +163,40 @@ func (m *Manager) Close() error {
 	return err
 }
 
-func (m *Manager) startOutbounds(outbounds []adapter.Outbound) error {
-	started := make(map[string]bool)
+func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
+	sortedOutbounds := make([]adapter.Outbound, 0, len(outbounds))
+	sorted := make(map[string]bool)
 	for {
 		canContinue := false
-	startOne:
-		for _, outboundToStart := range outbounds {
-			outboundTag := outboundToStart.Tag()
-			if started[outboundTag] {
+	sortOne:
+		for _, outboundToSort := range outbounds {
+			outboundTag := outboundToSort.Tag()
+			if sorted[outboundTag] {
 				continue
 			}
-			dependencies := outboundToStart.Dependencies()
+			dependencies := outboundToSort.Dependencies()
 			for _, dependency := range dependencies {
-				if !started[dependency] {
-					continue startOne
+				if !sorted[dependency] {
+					continue sortOne
 				}
 			}
-			started[outboundTag] = true
+			sorted[outboundTag] = true
 			canContinue = true
-			// Scoped outbounds also satisfy Endpoint structurally. Only registered
-			// endpoints belong to the endpoint manager's lifecycle scope.
-			if endpoint, isEndpoint := m.endpoint.Get(outboundTag); isEndpoint && endpoint == outboundToStart {
-				err := m.endpoint.StartEndpoint(endpoint)
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			_, isLifecycle := outboundToStart.(adapter.Lifecycle)
-			if !isLifecycle {
-				continue
-			}
-			err := m.startOutbound(outboundToStart, adapter.StartStateStart)
-			if err != nil {
-				return err
-			}
+			sortedOutbounds = append(sortedOutbounds, outboundToSort)
 		}
-		if len(started) == len(outbounds) {
+		if len(sorted) == len(outbounds) {
 			break
 		}
 		if canContinue {
 			continue
 		}
 		currentOutbound := common.Find(outbounds, func(it adapter.Outbound) bool {
-			return !started[it.Tag()]
+			return !sorted[it.Tag()]
 		})
 		var lintOutbound func(oTree []string, oCurrent adapter.Outbound) error
 		lintOutbound = func(oTree []string, oCurrent adapter.Outbound) error {
 			problemOutboundTag := common.Find(oCurrent.Dependencies(), func(it string) bool {
-				return !started[it]
+				return !sorted[it]
 			})
 			if common.Contains(oTree, problemOutboundTag) {
 				return E.New("circular outbound dependency: ", strings.Join(oTree, " -> "), " -> ", problemOutboundTag)
@@ -204,15 +209,15 @@ func (m *Manager) startOutbounds(outbounds []adapter.Outbound) error {
 			}
 			return lintOutbound(append(oTree, problemOutboundTag), problemOutbound)
 		}
-		return lintOutbound([]string{currentOutbound.Tag()}, currentOutbound)
+		return nil, lintOutbound([]string{currentOutbound.Tag()}, currentOutbound)
 	}
-	return nil
+	return sortedOutbounds, nil
 }
 
 func (m *Manager) Outbounds() []adapter.Outbound {
 	m.access.RLock()
 	defer m.access.RUnlock()
-	return m.outbounds
+	return slices.Clone(m.outbounds)
 }
 
 func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {

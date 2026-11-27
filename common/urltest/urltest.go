@@ -30,6 +30,7 @@ type HistoryStorage struct {
 	delayHistory   map[string][]*adapter.URLTestHistory
 	checking       map[string]time.Time
 	updateHooks    []*observable.Subscriber[struct{}]
+	selectionHooks []*observable.Subscriber[struct{}]
 	updateWait     chan struct{}
 	sequence       int64
 }
@@ -96,10 +97,21 @@ func (s *HistoryStorage) AddUpdateHook(hook *observable.Subscriber[struct{}]) {
 	s.updateHooks = append(s.updateHooks, hook)
 }
 
+// Idle connections follow committed selections. Probe progress still reaches
+// clients immediately, including callers waiting on an individual reservation.
+func (s *HistoryStorage) AddSelectionHook(hook *observable.Subscriber[struct{}]) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.selectionHooks = append(s.selectionHooks, hook)
+}
+
 func (s *HistoryStorage) NotifyUpdated() {
 	s.access.Lock()
 	defer s.access.Unlock()
 	s.notifyUpdated()
+	for _, hook := range s.selectionHooks {
+		hook.Emit(struct{}{})
+	}
 }
 
 func (s *HistoryStorage) LoadURLTestHistory(tag string, links ...string) *adapter.URLTestHistory {
@@ -289,6 +301,7 @@ func (s *HistoryStorage) Close() error {
 	defer s.access.Unlock()
 	s.checking = nil
 	s.updateHooks = nil
+	s.selectionHooks = nil
 	s.notifyWaiters()
 	return nil
 }

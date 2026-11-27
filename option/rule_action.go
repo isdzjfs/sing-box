@@ -162,12 +162,34 @@ type RouteActionOptions struct {
 	RawRouteOptionsActionOptions
 }
 
+type RouteFallbackDelay badoption.Duration
+
+func (d RouteFallbackDelay) MarshalJSON() ([]byte, error) {
+	return badoption.Duration(d).MarshalJSON()
+}
+
+func (d *RouteFallbackDelay) UnmarshalJSON(data []byte) error {
+	// Earlier testing builds stored this route field as a uint32 in nanoseconds.
+	var nanos uint32
+	if err := json.Unmarshal(data, &nanos); err == nil {
+		*d = RouteFallbackDelay(nanos)
+		return nil
+	}
+	return (*badoption.Duration)(d).UnmarshalJSON(data)
+}
+
+func (RouteFallbackDelay) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("RouteFallbackDelay", func() (*schema.Node, error) {
+		return schema.AnyOf(schema.UnsignedNode(32), schema.DurationNode()), nil
+	})
+}
+
 type RawRouteOptionsActionOptions struct {
 	OverrideAddress string `json:"override_address,omitempty"`
 	OverridePort    uint16 `json:"override_port,omitempty"`
 
-	NetworkStrategy *NetworkStrategy `json:"network_strategy,omitempty"`
-	FallbackDelay   uint32           `json:"fallback_delay,omitempty"`
+	NetworkStrategy *NetworkStrategy   `json:"network_strategy,omitempty"`
+	FallbackDelay   RouteFallbackDelay `json:"fallback_delay,omitempty"`
 
 	TCPPrefix                 []byte             `json:"tcp_prefix,omitempty"`
 	UDPDisableDomainUnmapping bool               `json:"udp_disable_domain_unmapping,omitempty"`

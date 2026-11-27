@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	boxTLS "github.com/sagernet/sing-box/common/tls"
-	"github.com/sagernet/sing/common/bufio"
+	sQUIC "github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -22,7 +22,12 @@ func newHTTP3RoundTripper(_ context.Context, dialer N.Dialer, serverAddr M.Socks
 	if tlsConfig == nil {
 		return nil, E.New("xhttp HTTP/3 requires TLS")
 	}
-	stdTLSConfig, err := buildSTDTLSConfig(tlsConfig, serverAddr, []string{http3.NextProtoH3})
+	tlsConfig = tlsConfig.Clone()
+	if tlsConfig.ServerName() == "" && serverAddr.IsValid() {
+		tlsConfig.SetServerName(serverAddr.AddrString())
+	}
+	tlsConfig.SetNextProtos([]string{http3.NextProtoH3})
+	stdTLSConfig, err := tlsConfig.STDConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -43,26 +48,22 @@ func newHTTP3RoundTripper(_ context.Context, dialer N.Dialer, serverAddr M.Socks
 	return &http3.Transport{
 		TLSClientConfig: stdTLSConfig,
 		QUICConfig:      quicConfig,
-		Dial: func(ctx context.Context, addr string, tlsConfig *stdTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+		Dial: func(ctx context.Context, _ string, _ *stdTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 			conn, err := dialer.DialContext(ctx, N.NetworkUDP, serverAddr)
 			if err != nil {
 				return nil, err
 			}
-			quicConn, err := quic.DialEarly(ctx, bufio.NewUnbindPacketConn(conn), conn.RemoteAddr(), tlsConfig, quicConfig)
+			quicConn, err := sQUIC.DialEarly(ctx, conn, tlsConfig, quicConfig)
 			if err != nil {
 				conn.Close()
 				return nil, err
 			}
+			// The connected UDP socket belongs to this transport until QUIC exits.
+			go func() {
+				<-quicConn.Context().Done()
+				conn.Close()
+			}()
 			return quicConn, nil
 		},
 	}, nil
-}
-
-func buildSTDTLSConfig(baseTLSConfig boxTLS.Config, destination M.Socksaddr, nextProtos []string) (*stdTLS.Config, error) {
-	tlsConfig := baseTLSConfig.Clone()
-	if tlsConfig.ServerName() == "" && destination.IsValid() {
-		tlsConfig.SetServerName(destination.AddrString())
-	}
-	tlsConfig.SetNextProtos(nextProtos)
-	return tlsConfig.STDConfig()
 }

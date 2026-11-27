@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -176,10 +177,10 @@ func (s *URLTest) InterruptsExternalConnections() bool {
 	return s.interruptExternalConnections || s.group != nil && s.group.interruptExternalConnections
 }
 
-func (s *URLTest) References() []string {
+func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	group.selectedAccess.RLock()
 	defer group.selectedAccess.RUnlock()
@@ -190,7 +191,7 @@ func (s *URLTest) References() []string {
 	if group.selectedOutboundUDP != nil && group.selectedOutboundUDP != group.selectedOutboundTCP {
 		references = append(references, group.selectedOutboundUDP.Tag())
 	}
-	return references
+	return references, nil
 }
 
 func (s *URLTest) Selected(network string) adapter.Outbound {
@@ -223,7 +224,9 @@ func (s *URLTest) CheckOutbounds() {
 }
 
 func (s *URLTest) PerformUpdateCheck() {
-	s.group.performUpdateCheck()
+	if s.group.performUpdateCheck() {
+		s.group.history.NotifyUpdated()
+	}
 }
 
 func (s *URLTest) InterfaceUpdated(ctx context.Context) {
@@ -298,10 +301,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		if !s.group.isSelectedOutbound(networkName, outbound, snapshot.generation) {
 			continue
 		}
-		s.logger.ErrorContext(ctx, err)
-		tag, link := URLTestHistoryScope(s.outbound, outbound, networkName, s.link)
-		s.group.history.DeleteURLTestHistory(tag, link)
-		return nil, err
+		return nil, s.handleDialFailure(ctx, outbound, err)
 	}
 	return nil, E.New("selected outbound changed while dialing")
 }
@@ -335,12 +335,27 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		if !s.group.isSelectedOutbound(N.NetworkUDP, outbound, snapshot.generation) {
 			continue
 		}
-		s.logger.ErrorContext(ctx, err)
-		tag, link := URLTestHistoryScope(s.outbound, outbound, N.NetworkUDP, s.link)
-		s.group.history.DeleteURLTestHistory(tag, link)
-		return nil, err
+		return nil, s.handleDialFailure(ctx, outbound, err)
 	}
 	return nil, E.New("selected outbound changed while listening packet")
+}
+
+func (s *URLTest) handleDialFailure(ctx context.Context, outbound adapter.Outbound, err error) error {
+	s.logger.ErrorContext(ctx, err)
+	if ctx.Err() != nil || E.IsClosedOrCanceled(err) {
+		return err
+	}
+	if failure, ok := errors.AsType[*memberDialError](err); ok {
+		outbound = failure.member
+	}
+	if outbound != nil {
+		if _, group := outbound.(adapter.OutboundGroup); !group {
+			s.group.history.DeleteURLTestHistory(outbound.Tag(), s.link)
+		}
+		err = &memberDialError{error: err}
+	}
+	s.PerformUpdateCheck()
+	return err
 }
 
 func (s *URLTest) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -389,7 +404,8 @@ type URLTestGroup struct {
 	access                       sync.Mutex
 	ticker                       *time.Ticker
 	close                        chan struct{}
-	started                      bool
+	started                      atomic.Bool
+	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 }
 
@@ -439,18 +455,23 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 func (g *URLTestGroup) PostStart() {
 	g.access.Lock()
 	defer g.access.Unlock()
-	g.started = true
+	if g.closed.Load() || g.started.Swap(true) {
+		return
+	}
 	g.lastActive.Store(time.Now())
 	g.startTickerLocked()
 	go g.CheckOutbounds(false)
 }
 
 func (g *URLTestGroup) Touch() {
-	if !g.started {
+	if !g.started.Load() {
 		return
 	}
 	g.access.Lock()
 	defer g.access.Unlock()
+	if g.closed.Load() {
+		return
+	}
 	if g.ticker != nil {
 		g.lastActive.Store(time.Now())
 		return
@@ -478,13 +499,15 @@ func (g *URLTestGroup) Close() error {
 	g.selectedAccess.Unlock()
 	g.access.Lock()
 	defer g.access.Unlock()
-	if g.ticker == nil {
+	if g.closed.Swap(true) {
 		return nil
 	}
-	g.ticker.Stop()
-	g.ticker = nil
-	g.pause.UnregisterCallback(g.pauseCallback)
-	g.pauseCallback = nil
+	if g.ticker != nil {
+		g.ticker.Stop()
+		g.ticker = nil
+		g.pause.UnregisterCallback(g.pauseCallback)
+		g.pauseCallback = nil
+	}
 	close(g.close)
 	return nil
 }
@@ -602,7 +625,9 @@ func (g *URLTestGroup) supportedSelectedOutbound(network string) urlTestOutbound
 	// A nested group can lose UDP support when its provider or selector changes.
 	// Ordinary outbound capabilities are immutable and need no extra hot-path work.
 	if _, nested := snapshot.outbound.(adapter.OutboundGroup); nested && !supportsNetwork(g.outbound, snapshot.outbound, network, make(map[adapter.Outbound]bool)) {
-		g.performUpdateCheck()
+		if g.performUpdateCheck() {
+			g.history.NotifyUpdated()
+		}
 		return g.selectedOutbound(network)
 	}
 	return snapshot
@@ -716,7 +741,7 @@ type urlTestResult struct {
 }
 
 func (g *URLTestGroup) urlTest(ctx context.Context, force bool, checkedAt time.Time) (map[string]uint16, error) {
-	if g.checking.Swap(true) {
+	if g.closed.Load() || g.checking.Swap(true) {
 		return make(map[string]uint16), nil
 	}
 	if checkedAt.IsZero() {
@@ -725,6 +750,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool, checkedAt time.T
 	defer g.checking.Store(false)
 	result := urlTestOutboundsAt(ctx, g.outbound, g.history, g.logger, g.outboundsSnapshot(), g.link, g.interval, force, checkedAt)
 	g.performUpdateCheck()
+	g.history.NotifyUpdated()
 	return result, nil
 }
 
@@ -842,7 +868,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 	}
 }
 
-func (g *URLTestGroup) performUpdateCheck() {
+func (g *URLTestGroup) performUpdateCheck() bool {
 	for {
 		g.membersAccess.RLock()
 		members, version := slices.Clone(g.outbounds), g.membersVersion
@@ -860,9 +886,8 @@ func (g *URLTestGroup) performUpdateCheck() {
 		g.membersAccess.RUnlock()
 		if updated {
 			g.interruptGroup.InterruptBefore(generation, g.interruptExternalConnections)
-			g.history.NotifyUpdated()
 		}
-		return
+		return updated
 	}
 }
 

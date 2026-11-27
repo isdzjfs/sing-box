@@ -14,11 +14,11 @@ import (
 )
 
 func (s *ECHClientConfig) fetchSTDConfig(ctx context.Context) (*STDConfig, error) {
-	config, err := s.configForHandshake(ctx)
+	tlsConfig, err := s.handshakeConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return config.STDConfig()
+	return tlsConfig.STDConfig()
 }
 
 func (s *ECHClientConfig) Dial(ctx context.Context, conn net.Conn, config *quic.Config) (*quic.Conn, error) {

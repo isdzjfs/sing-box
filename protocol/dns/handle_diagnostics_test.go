@@ -24,10 +24,10 @@ func TestHandleStreamDNSRequestReportsTruncatedRequestContext(t *testing.T) {
 		_ = clientConn.Close()
 	}()
 
-	err := HandleStreamDNSRequest(context.Background(), nil, serverConn, adapter.InboundContext{
+	err := NewDNSConnection(context.Background(), nil, serverConn, adapter.InboundContext{
 		Source: M.ParseSocksaddr("192.0.2.10:53000"),
 	})
 
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.EqualError(t, err, `read TCP DNS request payload (source="192.0.2.10:53000", declared_length=12): unexpected EOF`)
+	require.EqualError(t, err, `read TCP DNS request payload (source="192.0.2.10:53000", declared_length=12, actual_length=5): unexpected EOF`)
 }

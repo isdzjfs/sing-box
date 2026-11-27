@@ -39,6 +39,7 @@
 - `daemon/started_service.proto` 的 `GroupItem.urlTestTimeMillis` / `urlTestSequence` 与 `URLTestItemV2Result.sequence` 及其生成代码、libbox 字段、SenVPN 映射必须一起核对。秒和毫秒不可混用；兼容旧字段的转换要保留。
 - 成员刷新、测速去重、取消和连接代际的保护来自多次本地修复。不能只保留上表新测试而删掉 `protocol/group/urltest_test.go`、`selector_test.go` 中已有测试。
 - UT-03 / UT-05 的补充约束：普通路由连接继续经组拨号，由 `URLTest.DialContext` / `ListenPacket` 根据实际失败的节点和测试 URL 清理可选结果，保留其他 URL 的结果及可见历史。2026-11-02 同步未采用上游 `5372a195b` 在连接管理器中按路由快照叶子清理通用历史的方案，因为本地组拨号已处理真实失败，快照叶子可能在重试期间过期。证据为 `TestRouteDispatchesThroughResolvedGroup`、`TestURLTestRoutedDialFailureInvalidatesOnlyOwnHistoryScope` 及既有拨号切换/重试测试。
+- 2026-11-27 同步保留按测试 URL 存储的逐节点结果和预约。上游 `37fffa325` 在真实拨号失败后立即重选，父组必须沿用内层实际失败的节点，不能按重选后的叶子清理历史。调用方取消时保留可选结果。Selector 传回拨号时的成员，URLTest 在所属作用域处理一次。测速进度即时通知客户端，`route/reference.go` 的空闲连接管理在选择提交后更新。回归覆盖 `TestNestedURLTestDialFailureKeepsReplacementHistory`、`TestURLTestSelectorSwitchDuringFailedDial`、`TestProbeProgressPrecedesSelectionNotification` 和 `TestClosedURLTestDoesNotRestartTicker`。
 - UT-05 的内部连接边界：`ContextForMultiplexSession` 和 DNS transport 会显式清除外部连接标记；内部连接应随其所属组切换关闭，但不得通过继承的 `ConnectionTracker` 把原始入站连接登记到内部会话的代际。入口为 `adapter/inbound.go`、`dns/client.go`、`common/interrupt/context.go` 和 URLTest 的 `newSelectedConn` / `newSelectedPacketConn`；回归为 `TestURLTestInternalSessionDoesNotRegisterInboundGeneration`。2026-11-02 同步的上游 `0164ce7b8` 与本地入站追踪结合后需此适配；该回归在适配前失败。
 - SSH 复用的会话从服务上下文拨号。单个流取消后，共享握手仍受服务生命周期和 `C.TCPTimeout` 限制。超时连接不能进入会话缓存。入口为 `protocol/ssh/outbound.go`，回归为 `TestSharedSSHHandshakeUsesServiceTimeout`。
 - UDP 解析拨号同时服务路由和节点地址展示。`common/dialer/resolve.go` 的 `ListenPacketWithDestination` 对域名返回实际选中 IP，对 IP 字面量返回空解析地址。两条路径成功时都记录服务器 IP。回归为 `TestListenPacketWithDestinationRecordsServerAddress`。
@@ -64,7 +65,10 @@
 - `OBS-01` 跨越 TLS、路由和出站组连接包装。只保留日志格式而丢失实际选中节点追踪不算等价；只保留节点追踪而破坏 UT-01、UT-05 等代际/中断约束也不算等价。
 - `OBS-01` 也覆盖 TCP 前缀写入。前缀须先于已缓存的入站数据发出。失败时，错误保留底层原因、路由组、实际选中节点及拨号时取得的远端地址，日志不得包含前缀内容。入口为 `route/conn.go`，回归为 `TestTCPPrefixPrecedesBufferedPayload` 和 `TestTCPPrefixFailureKeepsSelectedOutboundAndCause`。
 - DNS 动态获取的 ECH 配置按握手取得快照。刷新缓存时，正在进行的 TLS 或 QUIC 握手应继续使用原配置。2026-11-18 同步中，上游 `9d3a1825d` 的 QUIC 路径把可变配置交给了调用方。`common/tls/ech.go` 和 `ech_quic.go` 现从锁内取得副本。`TestECHRefreshKeepsInFlightQUICConfig` 在适配前读到了后一轮的配置，使用 `with_quic` 标签运行。
+- 2026-11-27 采用上游 `0cdfc45e2` 的 `ECHClientConfig.handshakeConfig` 替代原来的锁内配置复制。不同握手各自克隆 TLS 配置，按查询名称共享缓存；保留 `TestECHRefreshKeepsInFlightQUICConfig` 的两次握手断言。XHTTP 的 HTTP/3 拨号也要经 `sing-quic.DialEarly` 取得当次 ECH 配置，回归为 `TestXHTTPHTTP3DialUsesDynamicECHResolver`。
+- 上游重写历史撤下了 TCP 前缀选项。本分支继续支持 `route`、`route-options` 和显式出站的 `bypass`，保留配置解析、预匹配、写入顺序及失败诊断。路由 `fallback_delay` 同时接受新时长字符串和已有配置使用的纳秒整数，见 `TestRouteFallbackDelayAcceptsDurationAndLegacyNanoseconds`。
 - `OBS-02` 的上下文由 DNS 入站、路由和 transport 分层补充。避免在多层重复拼接同一字段，但不能因此退化为只有最外层的通用错误。
+- TCP DNS 的读取循环移到 `protocol/dns.NewDNSConnection`。同一连接的响应写入串行，压缩后的实际报文长度用于帧头；截断请求保留底层错误以及声明和实收长度。原截断回归继续覆盖新的生产入口。
 - `XHTTP-01` 是并发关闭与错误传播修复，不是单纯修改日志文案。审查 `OpenStream` 返回值、请求体生命周期、pipe/wait reader、HTTP/2/HTTP/3 客户端或 XMux 清理顺序时，都要运行对应回归测试并核对原始错误是否仍可通过 `errors.Is` 识别。
 - XHTTP 分离下载配置同时指定 TLS 和 `domain_resolver` 时，下载端的 ECH 查询须使用指定的解析器。入口为 `transport/v2rayxhttp/client.go` 的 `newDownloadEndpoint`，回归为 `TestXHTTPDownloadECHUsesDownloadResolver`。
 
@@ -75,6 +79,7 @@
 | PP-01 | 运行时订阅仍可新增、替换和移除出站，并更新组成员与依赖。稳定包装器替换目标时，旧目标的 scope 必须及时释放；替换启动失败时释放候选，保留当前目标。关闭与发布须串行，关闭后不得接受新出站。普通出站与端点须按注册身份区分，不能仅以接口断言判断：新的 `Lifecycle` 使普通出站也结构性满足 `Endpoint`。 | `adapter/outbound/manager.go` 的 `Start`、`Add`、`Create`、`Remove`；`proxyprovider/manager.go` 的 `publish`、`startProviderOutbound`；`proxyprovider/outbound.go`；`box.go` 的启动与关闭顺序 | `adapter/outbound/manager_test.go` 的 `TestManagerRuntimeOutboundScopes`、`TestManagerFailedRuntimeStartupReleasesScope`、`TestManagerRejectedRemovalKeepsDependentOutbound`、`TestManagerRuntimeCreateReplacesScopedOutbound`、`TestManagerRuntimeAddRemoveDuringShutdown`；`proxyprovider/outbound_lifecycle_test.go`；根目录 `proxy_provider_start_test.go` 的启动、刷新和旧快照保留测试。 |
 
 - 2026-10-12 同步接受上游 `a691a4402` 的 `Start(stage, scope)` 与逆序资源清理，并保留本地运行时管理能力。上游 `a364ff479` 删除的是其未实现的热重载接口；本地 `proxyprovider` 已使用这些能力，不能同步删除。出站管理器以独立 scope 管理可移除的节点，订阅包装器以独立 scope 管理可替换的目标，避免长期保留已废弃对象的清理回调。
+- 2026-11-27 同步在建箱时校验出站依赖，每个启动阶段按当时注册的成员排序，关闭时先释放依赖其他节点的出站。订阅仍可在初始化后加入成员，独立 scope 和端点登记身份继续生效。见 `TestManagerOrdersCurrentMembersAtEveryStage` 及原运行时增删回归。
 - 涉及这些路径时运行上述回归与订阅刷新测试，并对 `adapter/outbound`、`proxyprovider`、`protocol/group` 执行竞态检测。UT-01 至 UT-09 的组成员、选择与结果契约仍同时适用。
 
 ## 每次上游同步的检查流程

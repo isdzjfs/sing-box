@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/observable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -273,4 +274,19 @@ func TestHistoryStorageWaitURLTestResultStopsWhenCheckFinishes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("waiting URL test did not stop")
 	}
+}
+
+func TestProbeProgressPrecedesSelectionNotification(t *testing.T) {
+	storage := NewHistoryStorage()
+	progress := observable.NewSubscriber[struct{}](1)
+	selection := observable.NewSubscriber[struct{}](1)
+	storage.AddUpdateHook(progress)
+	storage.AddSelectionHook(selection)
+	results, _ := progress.Subscription()
+	commits, _ := selection.Subscription()
+	storage.StoreURLTestFailure("node", time.Now(), "https://probe.invalid/")
+	require.Len(t, results, 1)
+	require.Empty(t, commits)
+	storage.NotifyUpdated()
+	require.Len(t, commits, 1)
 }

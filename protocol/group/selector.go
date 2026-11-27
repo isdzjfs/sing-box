@@ -159,8 +159,11 @@ func (s *Selector) InterruptsExternalConnections() bool {
 	return s.interruptExternalConnections
 }
 
-func (s *Selector) References() []string {
-	return []string{s.Now()}
+func (s *Selector) References() ([]string, []string) {
+	if tag := s.Now(); tag != "" {
+		return []string{tag}, nil
+	}
+	return nil, nil
 }
 
 func (s *Selector) Selected(network string) adapter.Outbound {
@@ -252,7 +255,7 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 	}
 	conn, err := selected.DialContext(ctx, network, destination)
 	if err != nil {
-		return nil, err
+		return nil, withFailedMember(err, selected)
 	}
 	trackedConn := s.interruptGroup.NewPendingConn(conn)
 	trackedConn.SetSelectedOutbound(selected.Type(), selected.Tag())
@@ -267,7 +270,7 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	}
 	conn, err := selected.ListenPacket(ctx, destination)
 	if err != nil {
-		return nil, err
+		return nil, withFailedMember(err, selected)
 	}
 	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 }

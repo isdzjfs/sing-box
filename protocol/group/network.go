@@ -1,6 +1,7 @@
 package group
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -29,6 +30,22 @@ func supportsNetwork(manager adapter.OutboundManager, detour adapter.Outbound, n
 	default:
 		return slices.Contains(detour.Network(), network)
 	}
+}
+
+// Capture the member that actually failed. A nested group can switch to a
+// healthy fallback before returning the error to its parent.
+type memberDialError struct {
+	error
+	member adapter.Outbound // nil when an inner URLTest already handled the failure
+}
+
+func (e *memberDialError) Unwrap() error { return e.error }
+
+func withFailedMember(err error, selected adapter.Outbound) error {
+	if _, ok := errors.AsType[*memberDialError](err); ok {
+		return err
+	}
+	return &memberDialError{error: err, member: selected}
 }
 
 // A nested URLTEST owns its probe URL; a selector inherits its parent's target.

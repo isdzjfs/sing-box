@@ -15216,6 +15216,19 @@
       },
       "additionalProperties": false
     },
+    "RouteFallbackDelay": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        {
+          "type": "string",
+          "pattern": "^[-+]?(((\\d+(\\.\\d*)?|\\.\\d+)(ns|us|µs|μs|ms|s|m|h|d))+|0)$"
+        }
+      ]
+    },
     "RouteOptions": {
       "type": "object",
       "properties": {
@@ -15937,9 +15950,7 @@
               ]
             },
             "fallback_delay": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
+              "$ref": "#/$defs/RouteFallbackDelay"
             },
             "tcp_prefix": {
               "anyOf": [
@@ -16012,9 +16023,7 @@
               ]
             },
             "fallback_delay": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
+              "$ref": "#/$defs/RouteFallbackDelay"
             },
             "tcp_prefix": {
               "anyOf": [
@@ -16094,9 +16103,7 @@
               ]
             },
             "fallback_delay": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4294967295
+              "$ref": "#/$defs/RouteFallbackDelay"
             },
             "tcp_prefix": {
               "anyOf": [

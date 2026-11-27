@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -320,4 +321,95 @@ func TestURLTestNestedTCPOnlyGroupMustNotWinUDPSelection(t *testing.T) {
 	if got := outer.NowForNetwork(N.NetworkUDP); got != "udp-capable" {
 		t.Fatalf("stale UDP selection survived nested refresh: %s", got)
 	}
+}
+
+func TestNestedURLTestDialFailureKeepsReplacementHistory(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			ctx := newTestURLTestContext()
+			history := service.PtrFromContext[urltest.HistoryStorage](ctx)
+			var cause error = context.Canceled
+			failed := &testURLTestOutbound{tag: "failed",
+				dialFn:         func(context.Context, string, M.Socksaddr) (net.Conn, error) { return nil, cause },
+				listenPacketFn: func(context.Context, M.Socksaddr) (net.PacketConn, error) { return nil, cause },
+			}
+			backup := &testURLTestOutbound{tag: "backup"}
+			nodes := map[string]adapter.Outbound{failed.Tag(): failed, backup.Tag(): backup}
+			manager := &testURLTestOutboundManager{outbounds: nodes}
+			newGroup := func(tag string, link string, members ...adapter.Outbound) *URLTest {
+				t.Helper()
+				logger := log.NewNOPFactory().Logger()
+				g, err := NewURLTestGroup(ctx, manager, logger, members, link, time.Minute, 50, time.Minute, false)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, g.Close()) })
+				return &URLTest{Adapter: outbound.NewAdapter("urltest", tag, nil, nil), group: g, outbound: manager, link: link, logger: logger}
+			}
+			inner := newGroup("inner", "https://inner.invalid/", failed, backup)
+			nodes[inner.Tag()] = inner
+			outer := newGroup("outer", "https://outer.invalid/", inner)
+			now := time.Now()
+			history.StoreURLTestHistory(failed.Tag(), &adapter.URLTestHistory{Time: now, Delay: 10}, inner.link)
+			history.StoreURLTestHistory(backup.Tag(), &adapter.URLTestHistory{Time: now, Delay: 100}, inner.link)
+			history.StoreURLTestHistory(failed.Tag(), &adapter.URLTestHistory{Time: now, Delay: 20}, outer.link)
+			inner.PerformUpdateCheck()
+			outer.PerformUpdateCheck()
+			dial := func() error {
+				if network == N.NetworkUDP {
+					_, err := outer.ListenPacket(ctx, M.Socksaddr{})
+					return err
+				}
+				_, err := outer.DialContext(ctx, network, M.Socksaddr{})
+				return err
+			}
+			require.ErrorIs(t, dial(), context.Canceled)
+			require.NotNil(t, history.LoadURLTestHistory(failed.Tag(), inner.link))
+			require.Equal(t, failed.Tag(), inner.NowForNetwork(network))
+			cause = errors.New("dial failed")
+			require.ErrorIs(t, dial(), cause)
+			require.Equal(t, backup.Tag(), inner.NowForNetwork(network))
+			require.Nil(t, history.LoadURLTestHistory(failed.Tag(), inner.link))
+			require.NotNil(t, history.LoadURLTestHistory(backup.Tag(), inner.link))
+			require.NotNil(t, history.LoadURLTestHistory(failed.Tag(), outer.link))
+		})
+	}
+}
+
+func TestURLTestSelectorSwitchDuringFailedDial(t *testing.T) {
+	ctx := newTestURLTestContext()
+	logger := log.NewNOPFactory().Logger()
+	failed := &testURLTestOutbound{tag: "failed"}
+	backup := &testURLTestOutbound{tag: "backup"}
+	manager := &testURLTestOutboundManager{outbounds: map[string]adapter.Outbound{failed.Tag(): failed, backup.Tag(): backup}}
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, manager)
+	node, err := NewSelector(ctx, nil, logger, "manual", option.SelectorOutboundOptions{Outbounds: []string{failed.Tag(), backup.Tag()}})
+	require.NoError(t, err)
+	selector := node.(*Selector)
+	require.NoError(t, selector.Start(adapter.StartStateStart, nil))
+	cause := errors.New("dial failed")
+	failed.dialFn = func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		require.True(t, selector.SelectOutbound(backup.Tag()))
+		return nil, cause
+	}
+	const link = "https://outer.invalid/"
+	group, err := NewURLTestGroup(ctx, manager, logger, []adapter.Outbound{selector}, link, time.Minute, 50, time.Minute, false)
+	require.NoError(t, err)
+	defer group.Close()
+	outer := &URLTest{group: group, outbound: manager, link: link, logger: logger}
+	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
+	for _, node := range []adapter.Outbound{failed, backup} {
+		history.StoreURLTestHistory(node.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10}, link)
+	}
+	_, err = outer.DialContext(ctx, N.NetworkTCP, M.Socksaddr{})
+	require.ErrorIs(t, err, cause)
+	require.Nil(t, history.LoadURLTestHistory(failed.Tag(), link))
+	require.NotNil(t, history.LoadURLTestHistory(backup.Tag(), link))
+}
+
+func TestClosedURLTestDoesNotRestartTicker(t *testing.T) {
+	group := newTestURLTestGroup(t, time.Minute, time.Minute)
+	require.NoError(t, group.Close())
+	group.PostStart()
+	group.Touch()
+	require.Nil(t, group.ticker)
+	require.NoError(t, group.Close())
 }
